@@ -1,24 +1,25 @@
-import fcntl
 import hmac
-import json
 import os
 import re
 from datetime import datetime, timezone
 
+import firebase_admin
+from firebase_admin import credentials, firestore
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 app = Flask(__name__)
-# за nginx стоит один прокси-сервер
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 CORS(app)
 
-SHOP_NAME = os.environ.get("SHOP_NAME", "ЭлектроМир (dev)")
-DATA_DIR = os.environ.get("DATA_DIR", "data")
+SHOP_NAME = os.environ.get("SHOP_NAME", "WattUp")
 ADMIN_PASSWORD_FILE = os.environ.get("ADMIN_PASSWORD_FILE", "secrets/admin_password.txt")
-ORDERS_FILE = os.path.join(DATA_DIR, "orders.json")
-LOCK_FILE = os.path.join(DATA_DIR, "orders.lock")
+FIREBASE_CRED_FILE = os.environ.get("FIREBASE_CRED_FILE", "secrets/serviceAccountKey.json")
+
+cred = credentials.Certificate(FIREBASE_CRED_FILE)
+firebase_admin.initialize_app(cred)
+db = firestore.client()
 
 CATEGORIES = [
     {"id": "cables", "name": "Кабели и провода"},
@@ -49,34 +50,25 @@ PRODUCTS_BY_ID = {p["id"]: p for p in PRODUCTS}
 PHONE_RE = re.compile(r"^[0-9+()\-\s]{5,20}$")
 
 
-def read_orders():
-    if not os.path.exists(ORDERS_FILE):
-        return []
-    with open(ORDERS_FILE, encoding="utf-8") as f:
-        return json.load(f)
-
-
-def add_order(order):
-    """Сохраняет заказ в файл. Блокировка нужна, так как работают 2 процесса Gunicorn."""
-    os.makedirs(DATA_DIR, exist_ok=True)
-    with open(LOCK_FILE, "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        orders = read_orders()
-        order["id"] = len(orders) + 1
-        orders.append(order)
-        tmp = ORDERS_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(orders, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, ORDERS_FILE)
-    return order
-
-
 def read_admin_password():
     try:
         with open(ADMIN_PASSWORD_FILE, encoding="utf-8") as f:
             return f.read().strip()
     except OSError:
         return None
+
+
+def add_order(order_data):
+    order_data["created"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    update_time, doc_ref = db.collection("orders").add(order_data)
+    return {"id": doc_ref.id, **order_data}
+
+
+def get_orders_reversed():
+    orders_ref = db.collection("orders").order_by(
+        "created", direction=firestore.Query.DESCENDING
+    )
+    return [{"id": doc.id, **doc.to_dict()} for doc in orders_ref.stream()]
 
 
 @app.get("/api/health")
@@ -137,7 +129,6 @@ def create_order():
         product = PRODUCTS_BY_ID.get(pid)
         if product is None or not (1 <= qty <= 99):
             return jsonify({"error": "Неверный товар или количество"}), 400
-        # цена берется на сервере, а не из запроса
         items.append({"id": pid, "name": product["name"], "price": product["price"], "qty": qty})
         total += product["price"] * qty
 
@@ -146,7 +137,6 @@ def create_order():
         "phone": phone,
         "items": items,
         "total": total,
-        "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     })
     return jsonify({"id": order["id"], "total": total}), 201
 
@@ -159,7 +149,7 @@ def admin_orders():
     given = request.headers.get("X-Admin-Password", "")
     if not hmac.compare_digest(given.encode(), expected.encode()):
         return jsonify({"error": "Неверный пароль"}), 401
-    return jsonify(list(reversed(read_orders())))
+    return jsonify(get_orders_reversed())
 
 
 if __name__ == "__main__":

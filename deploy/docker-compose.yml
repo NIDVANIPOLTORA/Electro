@@ -8,6 +8,8 @@ services:
       - admin_password
     volumes:
       - shop_data:/data
+      - ./secrets/serviceAccountKey.json:/app/secrets/serviceAccountKey.json:ro
+      - ./secrets/admin_password.txt:/app/secrets/admin_password.txt:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/api/health')"]
       interval: 5s
